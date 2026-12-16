@@ -20,6 +20,8 @@ The bug is check-then-act. The lock is released after reading the product and ta
 
 Why it is worse than no locks: the code looks thread-safe. It passes code review because there are locks, and nobody looks for a problem there. With no locks at all, the problem is obvious. Also the locks make the gap smaller, so the bug happens more rarely. Tests usually pass, and it shows up only in production under load, where it is hardest to find. And we still pay for locking without getting correct behavior.
 
+Two more bugs here. `product.Stock < quantity` reads `Stock` with no lock at all, so it is also a real data race (`-race` would catch this one). And there is no `nil` check, so an unknown ID panics.
+
 Fix: one `Lock()` for the whole block, fetching the product, checking and changing the stock, with `defer Unlock()`.
 
 ## Q4

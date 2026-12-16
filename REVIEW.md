@@ -1,55 +1,56 @@
 # Review
 
-## Race Condition 1
+## Race Condition 1: `GetStock`
 
-```go
-func (s *InventoryService) GetStock(productID string) int {
-    product := s.products[productID]
-    if product == nil {
-        return 0
-    }
-    return product.Stock
-}
-```
+- Code:
+  ```go
+  return product.Stock
+  ```
+- What happens: `Stock` is read without any lock, while `Reserve` can write it at the same time. That's a data race, so the read can return an old value (by Go memory model it's undefined behavior actually).
+- Production scenario: G1 is in checkout and runs `Reserve("A", 1)`, G2 is product page polling `GetStock("A")`. G2 shows "1 left" when real stock is already 0.
+- Fix approach: `s.mu.RLock()` / `defer s.mu.RUnlock()` around the read. Readers still don't block each other.
 
-`Stock()` is read without a lock when `Reserve()` can write it at the same time. If g1 does `Stock -= 1` while g2 calls `GetStock`, g2 can get an old value. Fix: wrap the read in `s.mu.RLock()` / `defer s.mu.RUnlock()`.
+## Race Condition 2: `Reserve`
 
-## Race Condition 2
+- Code:
+  ```go
+  if product.Stock < quantity {
+      return ErrInsufficientStock
+  }
+  product.Stock -= quantity
+  ```
+- What happens: check and update are two separate steps (check-then-act), and `-=` is not atomic too.
+- Production scenario: `Stock = 1`. G1 and G2 both pass the check, then G1 sets 0 and G2 sets -1. Two customers bought the last item, we oversell.
+- Fix approach: `s.mu.Lock()` for whole check + update, so they run in one critical section.
 
-```go
-if product.Stock < quantity {
-    return ErrInsufficientStock
-}
-product.Stock -= quantity
-```
+## Race Condition 3: `ReserveMultiple`
 
-The check and the update are separate steps, and `-=` is not atomic either. With `Stock = 1`, G1 and G2 both pass the check, then G1 sets 0 and G2 sets -1, so we oversell. Fix: `s.mu.Lock()` around both the check and the update so they run in one critical section.
+- Code:
+  ```go
+  for _, item := range items {
+      if s.products[item.ProductID].Stock < item.Quantity {
+          return ErrInsufficientStock
+      }
+  }
+  for _, item := range items {
+      s.products[item.ProductID].Stock -= item.Quantity
+  }
+  ```
+- What happens: same check-then-act, but across several products. Between the check loop and the update loop other goroutines can change stock.
+- Production scenario: A = 5, B = 5. G1 wants 5 of A and 5 of B, checks and passes. Then G2 reserves 3 of B. G1 subtracts anyway, B = -3.
+- Fix approach: hold one `s.mu.Lock()` for the whole method, check everything first and only then update.
 
-## Race Condition 3
+## Race Condition 4: `SafeReserve`
 
-```go
-for _, item := range items {
-    product := s.products[item.ProductID]
-    if product.Stock < item.Quantity {
-        return ErrInsufficientStock
-    }
-}
-for _, item := range items {
-    s.products[item.ProductID].Stock -= item.Quantity
-}
-```
-
-`ReserveMultiple()` has same check problem, but put across all products. With A = 5 and B = 5, G1 checks (A:5, B:5) and passes. Then G2 reserves 3 of B, and G1 subtracts anyway, so B = -3. Check and update should be done together. Fix: hold one `s.mu.Lock()` for the whole method.
-
-## Race Condition 4
-
-```go
-var mu sync.Mutex
-mu.Lock()
-defer mu.Unlock()
-```
-
-`mu` is created inside  function `SafeReserve`, but the function operates variables outside, so the mutex doesn't block anything. It behaves exactly like `Reserve` with no lock, with the same oversell. Fix: use a shared mutex on the struct (`s.mu`), not a local variable.
+- Code:
+  ```go
+  var mu sync.Mutex
+  mu.Lock()
+  defer mu.Unlock()
+  ```
+- What happens: every call creates its own mutex, so no two goroutines ever lock the same one. `Lock()` never waits and it works same as `Reserve` without lock.
+- Production scenario: same as #2, `Stock = 1`, G1 and G2 call `SafeReserve` at the same time, both lock their own `mu`, both pass the check, stock goes to -1.
+- Fix approach: the mutex must be shared, put it on the struct (`s.mu`) next to the data it protects.
 
 ## Additional Fixes
 
@@ -88,3 +89,12 @@ s.products[p.ID] = &p
 ```
 
 The constructor takes any data. If two products have the same ID, the second one silently replaces the first. Negative stock is also accepted. Fix: `NewSafeInventoryService` returns `ErrInvalidProduct` for a duplicate ID or `Stock < 0`.
+
+### Fix 5
+
+```go
+product := s.products[item.ProductID]
+if product.Stock < item.Quantity {
+```
+
+`ReserveMultiple` and `SafeReserve` don't check for `nil`. Unknown product ID means nil pointer and the whole service panics, one bad request can take it down. Fix: check `nil` and return `ErrProductNotFound` (with the ID in `ReserveMultiple`), same as `Reserve` already does.
