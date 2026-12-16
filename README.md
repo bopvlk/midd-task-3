@@ -15,8 +15,6 @@ make check   # fmt + vet + lint + race tests (100 runs on 1, 4 and 8 CPUs)
 make test    # tests once with -race
 ```
 
-Requires Go 1.26+ and `golangci-lint` for `make lint`.
-
 ## Design
 
 One `sync.RWMutex` for the whole service:
